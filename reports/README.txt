@@ -1,0 +1,1 @@
+No historical performance report is supplied. No verified historical NIFTY option candle dataset was provided or retrieved, so no backtest statistics are claimed. See project README for the required data schema and backtest invocation.

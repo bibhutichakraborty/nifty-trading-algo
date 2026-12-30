@@ -1,0 +1,43 @@
+# Environment files and credentials
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Local databases and trading data
+*.sqlite
+*.sqlite3
+*.db
+data/
+
+# Logs and backups
+*.log
+*.log.*
+*.bak
+*.backup
+*.old
+
+# Generated reports
+reports/*.csv
+
+# Sensitive key files
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Operating system files
+.DS_Store
+
+# Local virtual environment — may contain credentials
+.venv
+.venv/
+**/.venv/
+venv/
+**/venv/
