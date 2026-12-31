@@ -223,16 +223,51 @@ class PaperSession:
         self.state.open_positions = 1 if self.position else 0
         self.risk._save()
 
+    # DECISION_UI_V1: keep selected option contract and paper execution details visible in UI.
+    def _update_latest_decision(self, fields):
+        history = self.storage.get("strategy_log", [])
+        if not isinstance(history, list):
+            history = [history] if isinstance(history, dict) else []
+        if not history:
+            history.append({"time": datetime.now(IST).isoformat()})
+        history[-1].update(fields)
+        self.storage.set("strategy_log", history[-300:])
+
+    def _append_decision_event(self, event):
+        history = self.storage.get("strategy_log", [])
+        if not isinstance(history, list):
+            history = [history] if isinstance(history, dict) else []
+        history.append(event)
+        self.storage.set("strategy_log", history[-300:])
+
     def _enter(self, signal, spot: float):
         if self.position:
+            self._update_latest_decision({
+                "decision": "SIGNAL NOT ENTERED",
+                "entry_status": "NOT ENTERED",
+                "reason": "A PAPER position is already open",
+            })
             return
-        contract = self.selector.select(spot, signal.side, signal.timestamp.date())
-        premium = quote_ltp(self.adapter, contract.exchange_segment, contract.security_id)
+
+        try:
+            contract = self.selector.select(spot, signal.side, signal.timestamp.date())
+            premium = quote_ltp(self.adapter, contract.exchange_segment, contract.security_id)
+        except Exception as exc:
+            reason = f"Contract selection or option quote failed: {exc}"
+            self._update_latest_decision({
+                "decision": "ENTRY REJECTED",
+                "entry_status": "REJECTED",
+                "spot_at_signal": spot,
+                "option_type": signal.side,
+                "reason": reason,
+            })
+            LOG.exception("PAPER entry rejected before risk checks: %s", reason)
+            return
+
         qty = int(contract.lot_size)
         buy_fill = premium * (1 + SLIPPAGE_BPS / 10000)
         stop_trigger = buy_fill * (1 - settings.stop_loss_pct)
         stop_sell_fill = stop_trigger * (1 - SLIPPAGE_BPS / 10000)
-        # Conservative per-lot loss includes round-trip brokerage and both slippage legs.
         estimated_loss = (buy_fill - stop_sell_fill) * qty + 2 * BROKERAGE_PER_SIDE
         effective_stop = estimated_loss / (buy_fill * qty)
         deployed = 0.0
@@ -240,18 +275,31 @@ class PaperSession:
         required_cash = buy_fill * qty + BROKERAGE_PER_SIDE
         if required_cash > settings.capital:
             approved, reason = False, "paper cash limit exceeded"
+
+        contract_details = {
+            "symbol": contract.trading_symbol,
+            "security_id": str(contract.security_id),
+            "segment": contract.exchange_segment,
+            "strike": float(contract.strike),
+            "option_type": str(contract.option_type),
+            "expiry": str(contract.expiry),
+            "lot_size": qty,
+            "quantity": qty,
+            "spot_at_signal": float(spot),
+            "option_premium": float(premium),
+            "simulated_entry_price": float(buy_fill),
+            "stop_price": float(buy_fill * (1 - settings.stop_loss_pct)),
+            "target_price": float(buy_fill * (1 + settings.target_pct)),
+            "estimated_risk": float(estimated_loss),
+        }
+
         if not approved:
-            history = self.storage.get("strategy_log", [])
-            history.append({
-                "time": datetime.now(IST).isoformat(),
-                "decision": "SIGNAL REJECTED",
+            self._update_latest_decision({
+                "decision": "ENTRY REJECTED",
+                "entry_status": "REJECTED",
                 "reason": str(reason),
-                "symbol": contract.trading_symbol,
-                "premium": premium,
-                "quantity": qty,
-                "estimated_risk": estimated_loss,
+                **contract_details,
             })
-            self.storage.set("strategy_log", history[-300:])
             LOG.warning(
                 "SIGNAL REJECTED | %s | %s | premium=%.2f | lot=%s | estimated risk=₹%.2f | %s",
                 signal.side, contract.trading_symbol, premium, qty, estimated_loss, reason,
@@ -263,6 +311,11 @@ class PaperSession:
             "segment": contract.exchange_segment,
             "symbol": contract.trading_symbol,
             "side": signal.side,
+            "option_type": str(contract.option_type),
+            "strike": float(contract.strike),
+            "expiry": str(contract.expiry),
+            "spot_at_signal": float(spot),
+            "signal_time": signal.timestamp.isoformat(),
             "quantity": qty,
             "lot_size": qty,
             "entry_reference": premium,
@@ -270,9 +323,17 @@ class PaperSession:
             "entry_fee": BROKERAGE_PER_SIDE,
             "stop_price": buy_fill * (1 - settings.stop_loss_pct),
             "target_price": buy_fill * (1 + settings.target_pct),
+            "last_price": premium,
+            "last_price_time": datetime.now(IST).isoformat(),
             "opened_at": datetime.now(IST).isoformat(),
         }
         self._persist_position()
+        self._update_latest_decision({
+            "decision": "PAPER POSITION OPEN",
+            "entry_status": "ACCEPTED - PAPER ONLY",
+            "reason": signal.reason,
+            **contract_details,
+        })
         self.option_subscription = (MarketFeed.NSE_FNO, str(contract.security_id), MarketFeed.Ticker)
         self.feed.subscribe_symbols([self.option_subscription])
         LOG.warning(
@@ -292,6 +353,24 @@ class PaperSession:
             "PAPER SELL | %s | reason=%s | qty=%d | simulated exit=%.2f | net P&L=₹%.2f",
             pos["symbol"], reason, pos["quantity"], sell_fill, pnl,
         )
+        self._append_decision_event({
+            "time": datetime.now(IST).isoformat(),
+            "decision": "PAPER POSITION CLOSED",
+            "entry_status": "CLOSED - PAPER ONLY",
+            "reason": reason,
+            "symbol": pos.get("symbol"),
+            "security_id": pos.get("security_id"),
+            "strike": pos.get("strike"),
+            "option_type": pos.get("option_type", pos.get("side")),
+            "expiry": pos.get("expiry"),
+            "quantity": pos.get("quantity"),
+            "simulated_entry_price": pos.get("entry_price"),
+            "simulated_exit_price": sell_fill,
+            "target_price": pos.get("target_price"),
+            "stop_price": pos.get("stop_price"),
+            "net_pnl": pnl,
+            "opened_at": pos.get("opened_at"),
+        })
         self.position = None
         self.storage.set("paper_position", None)
         self.risk.record_trade(pnl)
@@ -388,6 +467,8 @@ class PaperSession:
                             record["reason"] = "No confirmed opening-range breakout"
 
                     history = self.storage.get("strategy_log", [])
+                    if not isinstance(history, list):
+                        history = [history] if isinstance(history, dict) else []
                     history.append(record)
                     self.storage.set("strategy_log", history[-300:])
 
@@ -397,6 +478,13 @@ class PaperSession:
                         self._enter(signal, price)
             elif self.position and security_id == self.position["security_id"]:
                 self.last_option_tick = self.last_any_tick
+                self.position["last_price"] = price
+                self.position["last_price_time"] = datetime.now(IST).isoformat()
+                self.position["unrealised_pnl"] = (
+                    (price - self.position["entry_price"]) * self.position["quantity"]
+                    - self.position.get("entry_fee", 0.0)
+                )
+                self.storage.set("paper_position", self.position)
                 if price <= self.position["stop_price"]:
                     self._exit(price, "STOP_LOSS")
                 elif price >= self.position["target_price"]:
