@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from config.settings import settings
-from dhanhq import DhanContext, MarketFeed
+from dhanhq import DhanContext, MarketFeed, dhanhq
 from src.niftybot.authentication import DhanCredentials
 from src.niftybot.dhan_adapter import DhanReadOnlyAdapter
 from src.niftybot.instrument_master import InstrumentMaster
@@ -125,6 +125,83 @@ class PaperSession:
         self.last_option_poll = 0.0
         self.option_subscription = None
         self.stop_requested = False
+
+    def _seed_opening_range(self, session_date):
+        client = dhanhq(self.dhan_context)
+        day = session_date.isoformat()
+        result = client.intraday_minute_data(
+            security_id=INDEX_SECURITY_ID,
+            exchange_segment="IDX_I",
+            instrument_type="INDEX",
+            from_date=day,
+            to_date=day,
+            interval=5,
+        )
+
+        if not isinstance(result, dict) or result.get("status") != "success":
+            raise RuntimeError(f"Dhan historical index data failed: {result}")
+
+        data = result.get("data")
+        rows = []
+
+        if isinstance(data, dict):
+            keys = ("timestamp", "open", "high", "low", "close")
+            if not all(k in data for k in keys):
+                raise RuntimeError("Dhan historical response is missing candle fields")
+            rows = [
+                dict(zip(keys, values))
+                for values in zip(*(data[k] for k in keys))
+            ]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            raise RuntimeError("Unrecognized Dhan historical candle response")
+
+        opening = {}
+        for row in rows:
+            raw_ts = row.get("timestamp")
+            if raw_ts is None:
+                continue
+            if isinstance(raw_ts, (int, float)) or str(raw_ts).isdigit():
+                stamp = datetime.fromtimestamp(float(raw_ts), UTC).astimezone(IST)
+            else:
+                stamp = datetime.fromisoformat(str(raw_ts))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=IST)
+                else:
+                    stamp = stamp.astimezone(IST)
+
+            if stamp.date() != session_date:
+                continue
+            if stamp.time() not in (dtime(9, 15), dtime(9, 20), dtime(9, 25)):
+                continue
+
+            from src.niftybot.models import Candle
+            opening[stamp.time()] = Candle(
+                stamp,
+                float(row["open"]),
+                float(row["high"]),
+                float(row["low"]),
+                float(row["close"]),
+                float(row.get("volume") or 0),
+            )
+
+        expected = (dtime(9, 15), dtime(9, 20), dtime(9, 25))
+        if any(t not in opening for t in expected):
+            raise RuntimeError(
+                "Could not recover all three opening candles from Dhan. "
+                f"Found: {[str(t) for t in sorted(opening)]}. "
+                "Refusing to run without a valid opening range."
+            )
+
+        for t in expected:
+            self.strategy.strategy.on_candle(opening[t])
+
+        LOG.warning(
+            "OPENING RANGE RECOVERED FROM DHAN | high=%.2f | low=%.2f | candles=3",
+            self.strategy.strategy.high,
+            self.strategy.strategy.low,
+        )
 
     def _on_connect(self, _feed):
         self.connected.set()
@@ -254,9 +331,8 @@ class PaperSession:
 
                 # STRATEGY_DECISION_LOG_V1: record every completed candle.
                 candle = self.strategy.last_candle
-                if candle is not None and candle.timestamp == stamp.replace(
-                    minute=(stamp.minute // 5) * 5, second=0, microsecond=0
-                ):
+                if candle is not None and candle.timestamp != getattr(self, "_last_logged_candle", None):
+                    self._last_logged_candle = candle.timestamp
                     stg = self.strategy.strategy
                     ct = candle.timestamp.time()
                     record = {
@@ -364,6 +440,8 @@ class PaperSession:
             raise RuntimeError("Start this supervised session between 09:10 and 15:30 IST on a trading day")
         if self.risk.state.killed:
             raise RuntimeError("Daily kill switch is active; refusing to start")
+        if now.time() >= dtime(9, 30) and self.strategy.strategy.high is None:
+            self._seed_opening_range(now.date())
         LOG.warning("PAPER ONLY | Live order placement is not implemented in this runner")
         LOG.warning(
             "Limits: capital=₹%.0f risk/trade=₹%.0f daily loss=₹%.0f trades/day=%d deployment=%.0f%% stop=%.0f%% target=%.0f%%",
